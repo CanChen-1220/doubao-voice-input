@@ -16,12 +16,13 @@ Keys:
   Esc           cancel the recording in progress
   Ctrl+Alt+X    insert the whole batch at the cursor and clear it
 
-Run:  pythonw voice_hotkey.py            (no console window)
-      python  voice_hotkey.py --selftest (record 2 s, transcribe, print result)
+Run:  pythonw voice_hotkey.py                      (no console window)
+      python  voice_hotkey.py --record 15 clip.wav (record a sample for bench.mjs)
 """
 
 from __future__ import annotations
 
+import array
 import ctypes
 import json
 import os
@@ -220,8 +221,9 @@ class Overlay:
     BG = "#111318"
     FG = "#f5f7fa"
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, config: dict | None = None) -> None:
         self.root = root
+        self.config = config or {}
         self.window = tk.Toplevel(root)
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
@@ -242,26 +244,51 @@ class Overlay:
         self.window.withdraw()
         self._hide_at: float | None = None
 
-    def show(self, text: str, colour: str = "#4ade80", auto_hide: float | None = None) -> None:
-        self.label.configure(text=text, fg=colour)
+    def show(self, text: str, colour: str = "#4ade80", auto_hide: float | None = None,
+             compact: bool = False) -> None:
+        # Two sizes, because the pill has two jobs. While recording it has to be readable
+        # from across the screen; while idle it only has to prove the tool is alive, so it
+        # shrinks, dims, and tucks into the very corner instead of floating in the way.
+        self.label.configure(
+            text=text,
+            fg=colour,
+            font=("Microsoft YaHei UI", 8 if compact else 11),
+            padx=7 if compact else 16,
+            pady=3 if compact else 9,
+        )
+        self.window.attributes("-alpha", 0.45 if compact else 0.94)
         self.window.update_idletasks()
         width = self.window.winfo_width()
         height = self.window.winfo_height()
         screen_w = self.window.winfo_screenwidth()
         screen_h = self.window.winfo_screenheight()
-        self.window.geometry(f"+{screen_w - width - 32}+{screen_h - height - 96}")
+        margin_x, margin_y = (6, 8) if compact else (32, 96)
+        corner = str(self.config.get("overlayCorner", "br")).lower()
+        x = margin_x if corner.endswith("l") else screen_w - width - margin_x
+        y = margin_y if corner.startswith("t") else screen_h - height - margin_y
+        self.window.geometry(f"+{x}+{y}")
         self.window.deiconify()
         self.window.lift()
         self._hide_at = time.time() + auto_hide if auto_hide else None
 
+    # Idle is a STATE, not the absence of one. The pill used to vanish whenever nothing was
+    # happening, so "running and waiting for F9" and "not running at all" looked identical —
+    # which is how a live instance got mistaken for a dead one and the launcher's silent
+    # "already running" exit looked like a broken launcher.
+    IDLE_TEXT = "● F9"
+    IDLE_FG = "#6b7280"
+
+    def idle(self) -> None:
+        self.show(self.IDLE_TEXT, self.IDLE_FG, compact=True)
+
     def tick(self) -> None:
         if self._hide_at is not None and time.time() >= self._hide_at:
             self._hide_at = None
-            self.window.withdraw()
+            self.idle()
 
     def hide(self) -> None:
         self._hide_at = None
-        self.window.withdraw()
+        self.idle()
 
 
 # --------------------------------------------------------------------------- #
@@ -273,18 +300,23 @@ class DictationApp:
     def __init__(self, root: tk.Tk, config: dict) -> None:
         self.root = root
         self.config = config
-        self.overlay = Overlay(root) if config.get("overlay", True) else None
+        self.overlay = Overlay(root, config) if config.get("overlay", True) else None
+        # Show it immediately, not on the first recording: the pill IS the on/off light.
+        if self.overlay:
+            self.overlay.idle()
         self.events: "queue.Queue[tuple[str, object]]" = queue.Queue()
 
         self.stream = None
-        self.chunks: list[bytes] = []
         self.started_at = 0.0
         # Most recent foreground window that is not one of our own overlays.
         self.last_external = 0
 
-        self.pending: list[dict] = []
+        # One recording in flight: the node worker it streams into, the audio
+        # queue feeding it, and a copy of the PCM kept only so a failed
+        # recognition can still be written to disk instead of lost.
+        self.session: dict | None = None
+        self.partial = ""
         self.lock = threading.Lock()
-        self.worker_active = False
 
         # Transcripts that could not be pasted (focus moved) wait here as one
         # growing clipboard payload.
@@ -334,6 +366,8 @@ class DictationApp:
                     self.on_toggle()
                 elif kind == "cancel":
                     self.on_cancel()
+                elif kind == "partial":
+                    self.partial = str(payload)
                 elif kind == "transcribed":
                     self.on_transcribed(payload)  # type: ignore[arg-type]
                 elif kind == "failed":
@@ -346,8 +380,11 @@ class DictationApp:
         if self.stream is not None:
             elapsed = time.time() - self.started_at
             if self.overlay is not None:
-                suffix = f"   · 待转写 {len(self.pending)}" if self.pending else ""
-                self.overlay.show(f"● 录音中  {int(elapsed // 60)}:{int(elapsed % 60):02d}{suffix}", "#f87171")
+                # Show the tail of the running transcript, so you can see the
+                # engine keeping up while you are still talking.
+                tail = self.partial[-28:]
+                suffix = f"   {tail}" if tail else ""
+                self.overlay.show(f"● {int(elapsed // 60)}:{int(elapsed % 60):02d}{suffix}", "#f87171")
             if elapsed >= float(self.config.get("maxSeconds") or 600):
                 self.finish_recording()
             current = foreground_window()
@@ -367,17 +404,57 @@ class DictationApp:
         if self.stream is None:
             return
         self.close_stream()
-        self.chunks = []
+        session, self.session = self.session, None
+        if session is not None:
+            session["cancelled"] = True
+            session["audio"].put(None)
+            try:
+                session["proc"].kill()
+            except Exception:
+                pass
+        self.partial = ""
         if self.overlay is not None:
             self.overlay.show("已取消", "#94a3b8", auto_hide=1.0)
 
     def start_recording(self) -> None:
         import sounddevice as sd
 
-        self.chunks = []
+        try:
+            proc = subprocess.Popen(
+                [find_node(), TRANSCRIBE],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=HERE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as error:
+            if self.overlay is not None:
+                self.overlay.show(f"启动识别进程失败：{error}", "#f87171", auto_hide=4.0)
+            return
+
+        session = {
+            "proc": proc,
+            "audio": queue.Queue(),
+            "chunks": [],
+            "window": 0,
+            "cancelled": False,
+            "stderr": [],
+        }
+
+        # Drain stderr continuously. Reading it only after stdout hits EOF would
+        # deadlock the worker as soon as it filled the pipe buffer.
+        def drain_stderr() -> None:
+            for line in proc.stderr:
+                session["stderr"].append(line.decode("utf-8", "replace").rstrip())
+
+        threading.Thread(target=drain_stderr, daemon=True).start()
 
         def callback(indata, _frames, _time_info, _status) -> None:
-            self.chunks.append(bytes(indata))
+            # Runs on the audio thread: never block it on a pipe write.
+            data = bytes(indata)
+            session["chunks"].append(data)
+            session["audio"].put(data)
 
         device = self.config.get("device")
         try:
@@ -391,12 +468,77 @@ class DictationApp:
             self.stream.start()
         except Exception as error:
             self.stream = None
+            try:
+                proc.kill()
+            except Exception:
+                pass
             if self.overlay is not None:
                 self.overlay.show(f"打不开麦克风：{error}", "#f87171", auto_hide=4.0)
             return
 
+        self.session = session
+        self.partial = ""
         self.started_at = time.time()
-        log("recording started")
+        threading.Thread(target=self.feed_loop, args=(session,), daemon=True).start()
+        threading.Thread(target=self.read_loop, args=(session,), daemon=True).start()
+        log(f"recording started, engine={self.config.get('engine', 'doubao')}")
+
+    def feed_loop(self, session: dict) -> None:
+        """Pump recorded audio into the worker until the recording ends."""
+        proc = session["proc"]
+        while True:
+            data = session["audio"].get()
+            if data is None:
+                break
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+            except Exception:
+                break  # the worker died; read_loop reports why
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    def read_loop(self, session: dict) -> None:
+        """Turn the worker's NDJSON into app events."""
+        proc = session["proc"]
+        final_seen = False
+        for raw in proc.stdout:
+            try:
+                message = json.loads(raw.decode("utf-8", "replace").strip() or "{}")
+            except ValueError:
+                continue
+            kind = message.get("t")
+            if kind == "partial":
+                self.events.put(("partial", message.get("text", "")))
+            elif kind == "final":
+                final_seen = True
+                self.events.put(("transcribed", (message.get("text", ""), session["window"])))
+            elif kind == "error":
+                final_seen = True
+                self.events.put(("failed", self.keep_audio(session, message.get("message", "识别失败"))))
+        proc.wait()
+        if not final_seen and not session["cancelled"]:
+            detail = "\n".join(session["stderr"]).strip()
+            self.events.put(("failed", self.keep_audio(session, detail or "识别进程异常退出")))
+
+    def keep_audio(self, session: dict, reason: str) -> str:
+        """Write the recording to disk so a failed recognition is not a lost thought."""
+        pcm = b"".join(session["chunks"])
+        if len(pcm) < SAMPLE_RATE // 2:
+            return reason
+        path = os.path.join(tempfile.gettempdir(), f"dsh-dictation-{uuid.uuid4().hex}.wav")
+        try:
+            with wave.open(path, "wb") as handle:
+                handle.setnchannels(CHANNELS)
+                handle.setsampwidth(2)
+                handle.setframerate(SAMPLE_RATE)
+                handle.writeframes(pcm)
+        except OSError:
+            return reason
+        log(f"kept audio at {path}")
+        return f"{reason}（录音已保留：{path}）"
 
     def close_stream(self) -> None:
         stream, self.stream = self.stream, None
@@ -412,70 +554,29 @@ class DictationApp:
         if self.stream is None:
             return
         self.close_stream()
-        pcm = b"".join(self.chunks)
-        self.chunks = []
-        seconds = len(pcm) / (SAMPLE_RATE * 2)
-        if len(pcm) < SAMPLE_RATE // 2:
+        session, self.session = self.session, None
+        if session is None:
+            return
+
+        seconds = sum(len(chunk) for chunk in session["chunks"]) / (SAMPLE_RATE * 2)
+        session["window"] = self.last_external or foreground_window()
+        # Closing the queue closes the worker's stdin, which is how the engine
+        # is told the utterance is over.
+        session["audio"].put(None)
+
+        if seconds < 0.5:
+            session["cancelled"] = True
+            try:
+                session["proc"].kill()
+            except Exception:
+                pass
             if self.overlay is not None:
                 self.overlay.show("太短了，没录到内容", "#fbbf24", auto_hide=1.5)
             return
 
-        path = os.path.join(tempfile.gettempdir(), f"dsh-dictation-{uuid.uuid4().hex}.wav")
-        with wave.open(path, "wb") as handle:
-            handle.setnchannels(CHANNELS)
-            handle.setsampwidth(2)
-            handle.setframerate(SAMPLE_RATE)
-            handle.writeframes(pcm)
-
-        with self.lock:
-            origin = self.last_external or foreground_window()
-            self.pending.append({"path": path, "seconds": seconds, "window": origin})
-            depth = len(self.pending)
-            should_start = not self.worker_active
-            if should_start:
-                self.worker_active = True
-
-        log(f"queued {seconds:.1f}s, depth={depth}, target={origin} ({window_title(origin)})")
-        if should_start:
-            threading.Thread(target=self.worker_loop, daemon=True).start()
+        log(f"stopped {seconds:.1f}s, target={session['window']} ({window_title(session['window'])})")
         if self.overlay is not None:
-            self.overlay.show(f"转写中…  {seconds:.0f}s 音频" + (f"  · 还有 {depth - 1} 段" if depth > 1 else ""), "#60a5fa")
-
-    def worker_loop(self) -> None:
-        while True:
-            with self.lock:
-                if not self.pending:
-                    self.worker_active = False
-                    return
-                job = self.pending.pop(0)
-            try:
-                with self.lock:
-                    remaining = len(self.pending)
-                log(f"worker start, remaining={remaining}")
-                text = self.run_transcribe(job["path"])
-                log("worker done")
-                self.events.put(("transcribed", (text, job["window"])))
-            except Exception as error:
-                self.events.put(("failed", str(error)))
-            finally:
-                try:
-                    os.remove(job["path"])
-                except OSError:
-                    pass
-
-    def run_transcribe(self, path: str) -> str:
-        completed = subprocess.run(
-            [find_node(), TRANSCRIBE, path],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=600,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if completed.returncode != 0:
-            raise RuntimeError((completed.stderr or "识别失败").strip())
-        return completed.stdout.strip()
+            self.overlay.show(f"收尾中…  {self.partial[-24:]}", "#60a5fa")
 
     # -- delivery ----------------------------------------------------------- #
 
@@ -490,9 +591,12 @@ class DictationApp:
         remember(text)
 
         same_window = origin == 0 or foreground_window() == origin
-        log(f"deliver: origin={origin} ({window_title(origin)}) now={foreground_window()} ({window_title(foreground_window())}) -> {'paste' if same_window else 'clipboard'}")
+        auto = bool(self.config.get("autoPaste", True)) and same_window
+        # Log the branch actually taken. This used to report the window test
+        # only, so a run with autoPaste off still logged "-> paste".
+        log(f"deliver: origin={origin} ({window_title(origin)}) now={foreground_window()} ({window_title(foreground_window())}) -> {'paste' if auto else 'clipboard'}")
 
-        if self.config.get("autoPaste", True) and same_window:
+        if auto:
             # Reached the cursor: clear the batch; the clipboard keeps just this
             # text so a silent miss can still be recovered with a plain Ctrl+V.
             with self.clip_lock:
@@ -587,38 +691,59 @@ def acquire_single_instance() -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def selftest(config: dict) -> int:
+def list_devices(config: dict) -> int:
+    """Show which inputs actually carry audio, at the format the recorder uses.
+
+    Worth a command of its own: a virtual or disconnected input returns digital silence,
+    the engine answers "no speech", and the overlay says 没听清 — which reads as a
+    recognition failure, not a device failure. This machine's default input was a UU
+    virtual device recording exact zeros while a real mic sat at index 2.
+    """
     import sounddevice as sd
 
-    print("录音 2 秒…", flush=True)
+    print(f"录音格式 {SAMPLE_RATE} Hz / {CHANNELS}ch / int16。config.json 里 device = {config.get('device')!r}\n")
+    for index, info in enumerate(sd.query_devices()):
+        if info["max_input_channels"] < 1:
+            continue
+        try:
+            with sd.RawInputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16", device=index) as stream:
+                time.sleep(0.4)
+                data, _overflow = stream.read(SAMPLE_RATE // 2)
+        except Exception as exc:  # unsupported rate, exclusive mode, phantom entry
+            print(f"  [{index:2}] 打不开 — {str(exc).splitlines()[0][:52]}  {info['name'][:34]}")
+            continue
+        samples = array.array("h", bytes(data))
+        peak = max((abs(v) for v in samples), default=0)
+        # Not `peak == 0`: the dead virtual device on this machine reads 1, a single LSB of
+        # dither, which a stricter test would have reported as a working mic. A real mic's
+        # idle noise floor sits two orders of magnitude above that (122 measured on FrontMic).
+        mark = f"静音 ✗ peak={peak}" if peak < 16 else f"有信号 ✓ peak={peak}"
+        print(f"  [{index:2}] {mark:<22} {info['name'][:40]}")
+    print("\n挑一个「有信号」的,把它的序号写进 config.json 的 device。全是静音就先去系统声音设置里确认麦克风没被静音或禁用。")
+    return 0
+
+
+def record_clip(config: dict, seconds: float, path: str) -> int:
+    """Record a fixed sample for bench.mjs to replay through every engine."""
+    import sounddevice as sd
+
+    print(f"录音 {seconds:g} 秒…", flush=True)
     frames = []
     with sd.RawInputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16", device=config.get("device")) as stream:
-        deadline = time.time() + 2.0
+        deadline = time.time() + seconds
         while time.time() < deadline:
             data, _overflow = stream.read(1024)
             frames.append(bytes(data))
     pcm = b"".join(frames)
-    print(f"采集 {len(pcm) / (SAMPLE_RATE * 2):.2f}s，开始转写…", flush=True)
 
-    path = os.path.join(tempfile.gettempdir(), "dsh-dictation-selftest.wav")
     with wave.open(path, "wb") as handle:
         handle.setnchannels(CHANNELS)
         handle.setsampwidth(2)
         handle.setframerate(SAMPLE_RATE)
         handle.writeframes(pcm)
-
-    completed = subprocess.run(
-        [find_node(), TRANSCRIBE, path],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=600,
-    )
-    print("returncode:", completed.returncode)
-    print("stdout:", completed.stdout.strip() or "(空)")
-    print("stderr:", completed.stderr.strip() or "(无)")
-    return completed.returncode
+    print(f"已保存 {len(pcm) / (SAMPLE_RATE * 2):.2f}s -> {path}")
+    print(f"现在跑: node bench.mjs {path}")
+    return 0
 
 
 def main() -> int:
@@ -635,11 +760,32 @@ def main() -> int:
     threading.excepthook = lambda args: log(f"THREAD UNCAUGHT: {args.exc_type.__name__}: {args.exc_value}")
 
     config = load_config()
-    if "--selftest" in sys.argv:
-        return selftest(config)
+    if "--devices" in sys.argv:
+        return list_devices(config)
+    if "--record" in sys.argv:
+        index = sys.argv.index("--record")
+        rest = sys.argv[index + 1 :]
+        if len(rest) < 2:
+            print("用法: python voice_hotkey.py --record <秒数> <输出.wav>")
+            return 2
+        return record_clip(config, float(rest[0]), rest[1])
 
     if not acquire_single_instance():
         log("already running, exiting this launch")
+        # Say so. Exiting silently here is indistinguishable from the launcher being broken:
+        # you double-click, nothing happens, and you conclude the tool is dead when in fact
+        # a healthy instance is already listening on the hotkey.
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                0,
+                f"语音输入已经在运行了，按 {config.get('hotkey', 'f9').upper()} 就能说话。\n\n"
+                "右下角有一个「● 语音待命」的小标签，那就是它。\n"
+                "想重启的话先运行「停止语音输入.bat」。",
+                "语音输入",
+                0x40,  # MB_ICONINFORMATION
+            )
+        except Exception:
+            pass
         return 0
 
     root = tk.Tk()

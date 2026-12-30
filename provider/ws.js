@@ -289,6 +289,12 @@ export class WebSocketClient {
     this.#write(OP_BINARY, Buffer.from(payload))
   }
 
+  /** Send one UTF-8 text message; Deepgram and ElevenLabs control frames are text. */
+  sendText(text) {
+    if (this.#closed) throw new Error('WebSocket is closed')
+    this.#write(OP_TEXT, Buffer.from(text, 'utf8'))
+  }
+
   /** Resolve with the next message payload, or reject when the socket ends. */
   next() {
     const queued = this.#queue.shift()

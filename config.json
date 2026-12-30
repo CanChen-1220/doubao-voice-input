@@ -1,7 +1,43 @@
 {
+  "engine": "doubao",
   "hotkey": "f9",
   "device": null,
   "maxSeconds": 600,
-  "autoPaste": false,
-  "overlay": true
+  "autoPaste": true,
+  "overlay": true,
+  "hotwords": [
+    "decal",
+    "shader",
+    "shadergraph",
+    "scanline",
+    "p4",
+    "Perforce",
+    "CL",
+    "PBR",
+    "Uber Shader",
+    "URP",
+    "粒子",
+    "高亮",
+    "法线"
+  ],
+  "corrections": {
+    "批 four": "p4",
+    "批four": "p4",
+    "p four": "p4",
+    "P four": "p4",
+    "Uber shad": "Uber Shader",
+    "uber shad": "Uber Shader",
+    "PBRD 靠": "PBR Decal",
+    "PBRD靠": "PBR Decal",
+    "逐离子": "逐粒子",
+    "离子投影": "粒子投影",
+    "Skyline": "scanline",
+    "skyline": "scanline"
+  },
+  "doubao": {},
+  "elevenlabs": {},
+  "deepgram": {
+    "model": "nova-3",
+    "language": "zh"
+  }
 }

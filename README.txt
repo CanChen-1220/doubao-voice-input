@@ -1,53 +1,69 @@
-豆包语音输入（热键版）
-======================
+语音输入（热键版，可切换识别引擎）
+==================================
 
-全局按住说话 → 豆包转文字 → 剪贴板 → 手动粘贴。任何软件都能用，
-切窗口、切对话都不受影响。
+全局按 F9 说话 → 边说边出字 → 再按 F9 结束，文字自动插入光标处。
+任何软件都能用，切窗口、切对话都不受影响。
+
+!! 先做这件事 !!
+----------------
+credentials.json 里原来那个火山引擎 Access Token 已经在一次排查里泄露过，
+请到 https://console.volcengine.com/speech/app 重新生成，再填回去。
+所有引擎的密钥都只放 credentials.json（已在 .gitignore 里），不要放别处。
+
+三步开始用
+----------
+1. 记事本打开 credentials.json，填 doubao.appKey / doubao.accessKey
+2. 双击「启动语音输入.vbs」
+3. 按 F9 说话，再按 F9 结束，文字自动插入到光标处
 
 用法
 ----
-F9          开始录音，再按一次结束。文字进剪贴板（多段自动累积，每段一行）。
-Ctrl+V      把剪贴板里的内容贴到当前光标。
-Ctrl+Alt+X  贴到当前光标，并清空剪贴板批次。
+F9          开始录音，再按一次结束。录音时右下角显示实时转写。
 Esc         取消正在进行的录音。
+Ctrl+Alt+X  把剪贴板批次贴到光标处并清空（焦点换过窗口时才需要）。
+
+换引擎
+------
+改 config.json 里的 "engine"，不用重启，下一次录音就生效：
+    doubao       豆包 Seed-ASR 2.0（火山引擎）
+    deepgram     Deepgram Nova-3
+    elevenlabs   ElevenLabs Scribe v3 Live
+
+密钥分别填到 credentials.json 的 deepgram.apiKey / elevenlabs.apiKey。
+    Deepgram    https://console.deepgram.com
+    ElevenLabs  https://elevenlabs.io/app/settings/api-keys
+没填密钥的引擎不会报错，对比工具里标成 skipped: no key。
+
+对比哪个更准
+------------
+    python voice_hotkey.py --record 15 clip.wav
+    node bench.mjs clip.wav
+同一段录音喂给每个引擎，输出首字延迟、总耗时和各自的转写结果。
+用你自己的术语说一段，自己看谁听得准。
+
+术语表
+------
+config.json 的 hotwords 是术语表，Deepgram 会自动当 keyterm 发过去。
+config.json 的 corrections 是转写后的替换表，对所有引擎生效。
+默认只放了不会误伤正常中文的词（批 four → p4、Uber shad → Uber Shader 等）。
 
 安装步骤（新电脑）
 ------------------
-1. 装好 Node.js（https://nodejs.org ，LTS 版）和 Python（https://www.python.org ，
-   安装时勾选 "Add python.exe to PATH"）。
-2. 双击「安装依赖.bat」，它会自动 pip 安装 sounddevice / keyboard / pyperclip。
-3. 用记事本打开 credentials.json，填入你的火山引擎 App ID 和 Access Token：
-       appKey     -> App ID（火山语音控制台里的 APPID）
-       accessKey  -> Access Token
-   endpoint 和 resourceId 已经填好，一般不用改。
-4. 双击「启动语音输入.vbs」开始用。
-5. （可选）双击「安装自启.bat」，开机自动后台运行。
+1. 装 Node.js（https://nodejs.org，LTS）和 Python（勾 "Add python.exe to PATH"）
+2. 双击「安装依赖.bat」
+3. 填 credentials.json
+4. 双击「启动语音输入.vbs」
+5.（可选）双击「安装自启.bat」开机自启
 
-获取凭据
---------
-火山引擎控制台：https://console.volcengine.com/speech/app
-创建应用时勾选「流式语音识别大模型」（Seed-ASR 2.0），应用详情里能看到
-AppID 和 Access Token。
+自检
+----
+    node test_corrections.mjs
 
-改按键 / 其他设置
------------------
-编辑 config.json：
-    hotkey        录音快捷键（默认 f9，可改成 f8、ctrl+alt+space 等）
-    device        麦克风名（null = 系统默认）
-    maxSeconds    单次录音上限（默认 600 秒）
-    autoPaste     true = 转写完自动粘贴（不推荐，见下）；false = 手动（默认）
-    overlay       是否显示右下角悬浮状态窗
-
-为什么默认不自动粘贴
---------------------
-自动粘贴需要判断"光标当前在不在输入框里"，而很多程序（尤其是 Electron 做的，
-比如 DeepSeek Harness）对外只暴露同一个窗口，程序分不清光标在输入框还是正文，
-容易把字贴丢。所以默认手动，由你决定贴到哪。
-
-日志和备份
-----------
-- voice_hotkey.log      运行日志，出问题看这里
-- voice_hotkey.history.txt   每段转写文字都存一份，丢了能找回来
+日志
+----
+voice_hotkey.log           运行日志
+voice_hotkey.history.txt   每段转写都留一份
+识别失败时录音会存成 WAV，路径写在日志里，话不会丢。
 
 停止运行
 --------
